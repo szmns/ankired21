@@ -23,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -32,69 +33,159 @@ import java.util.Locale
 
 private const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
 private val CARDS_URI: Uri = Uri.parse("content://com.ichi2.anki.flashcards/cards")
+private const val PREFS_NAME = "anki_red_snapshot_prefs"
+private const val KEY_SNAPSHOT = "red_snapshot_keys"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                RedExportScreen()
+                RedDiffExportScreen()
             }
         }
     }
 }
 
+private data class RedCardEntry(
+    val key: String,
+    val firstLine: String
+)
+
+private data class LoadResult(
+    val entries: List<RedCardEntry>,
+    val status: String
+)
+
 @Composable
-private fun RedExportScreen() {
+private fun RedDiffExportScreen() {
     val context = LocalContext.current
-    var status by remember { mutableStateOf("Готово к выгрузке") }
+    var onlyNew by remember { mutableStateOf(true) }
+    var status by remember {
+        val snapCount = loadSnapshot(context).size
+        mutableStateOf("Готово. В снимке: $snapCount")
+    }
+    var allEntries by remember { mutableStateOf<List<RedCardEntry>>(emptyList()) }
     var exportText by remember { mutableStateOf("") }
 
-    fun runExport() {
-        val result = loadRedCardsLast24h(context)
-        exportText = result.text
-        status = result.status
+    fun rebuildText(entries: List<RedCardEntry>, filterNew: Boolean) {
+        val snapshot = loadSnapshot(context)
+        val filtered = if (filterNew) {
+            entries.filter { it.key !in snapshot }
+        } else {
+            entries
+        }
+        exportText = filtered.joinToString("\n") { "• ${it.firstLine}" }
+        val modeLabel = if (filterNew) "новых" else "всех красных"
+        status = "Показано $modeLabel: ${filtered.size} (всего flag=1: ${entries.size}, в снимке: ${snapshot.size})"
+    }
+
+    fun refreshCards() {
+        val loaded = loadAllRedCards(context)
+        if (loaded.entries.isEmpty() && loaded.status.startsWith("Ошибка")) {
+            allEntries = emptyList()
+            exportText = ""
+            status = loaded.status
+            return
+        }
+        allEntries = loaded.entries
+        rebuildText(allEntries, onlyNew)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            runExport()
+            refreshCards()
         } else {
             status = "Нет разрешения на базу AnkiDroid"
         }
+    }
+
+    fun ensurePermissionAndRun(action: () -> Unit) {
+        val hasPerm = ContextCompat.checkSelfPermission(context, ANKI_PERMISSION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasPerm) action() else permissionLauncher.launch(ANKI_PERMISSION)
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Anki Red 24h Export", style = MaterialTheme.typography.headlineSmall)
+        Text("Anki Red Diff Export", style = MaterialTheme.typography.headlineSmall)
 
-        Button(
-            onClick = {
-                val hasPerm = ContextCompat.checkSelfPermission(context, ANKI_PERMISSION) ==
-                    PackageManager.PERMISSION_GRANTED
-                if (hasPerm) runExport() else permissionLauncher.launch(ANKI_PERMISSION)
-            },
-            modifier = Modifier.fillMaxWidth()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Собрать красные за 24 часа")
+            FilterChip(
+                selected = onlyNew,
+                onClick = {
+                    onlyNew = true
+                    if (allEntries.isNotEmpty()) rebuildText(allEntries, true)
+                },
+                label = { Text("Только новые", maxLines = 1, softWrap = false) }
+            )
+            FilterChip(
+                selected = !onlyNew,
+                onClick = {
+                    onlyNew = false
+                    if (allEntries.isNotEmpty()) rebuildText(allEntries, false)
+                },
+                label = { Text("Все красные", maxLines = 1, softWrap = false) }
+            )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { ensurePermissionAndRun { refreshCards() } },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+            ) {
+                Text("Собрать", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+
+            OutlinedButton(
+                onClick = {
+                    ensurePermissionAndRun {
+                        val loaded = loadAllRedCards(context)
+                        if (loaded.entries.isNotEmpty() || !loaded.status.startsWith("Ошибка")) {
+                            allEntries = loaded.entries
+                            saveSnapshot(context, loaded.entries.map { it.key }.toSet())
+                            rebuildText(allEntries, onlyNew)
+                            status = "Снимок обновлён (${loaded.entries.size} карточек)"
+                        } else {
+                            status = loaded.status
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+            ) {
+                Text("Зафиксировать", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             OutlinedButton(
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("anki_red_24h", exportText))
+                    cm.setPrimaryClip(ClipData.newPlainText("anki_red_diff", exportText))
                     status = "Скопировано в буфер"
                 },
-                enabled = exportText.isNotBlank()
+                enabled = exportText.isNotBlank(),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
             ) {
-                Text("Копировать")
+                Text("Копировать", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
 
             OutlinedButton(
@@ -105,18 +196,22 @@ private fun RedExportScreen() {
                     }
                     context.startActivity(Intent.createChooser(intent, "Отправить список"))
                 },
-                enabled = exportText.isNotBlank()
+                enabled = exportText.isNotBlank(),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
             ) {
-                Text("Поделиться")
+                Text("Поделиться", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
 
             OutlinedButton(
                 onClick = {
                     status = saveTxtToDownloads(context, exportText)
                 },
-                enabled = exportText.isNotBlank()
+                enabled = exportText.isNotBlank(),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
             ) {
-                Text("Сохранить .txt")
+                Text(".txt", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
 
@@ -129,7 +224,7 @@ private fun RedExportScreen() {
                 .weight(1f)
         ) {
             Text(
-                text = if (exportText.isBlank()) "Список появится здесь" else exportText,
+                text = if (exportText.isBlank()) "Новых красных карточек нет (или нажмите «Зафиксировать»)" else exportText,
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier
@@ -140,17 +235,21 @@ private fun RedExportScreen() {
     }
 }
 
-private data class ExportResult(val text: String, val status: String)
+private fun loadSnapshot(context: Context): Set<String> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getStringSet(KEY_SNAPSHOT, emptySet())?.toSet() ?: emptySet()
+}
 
-private fun loadRedCardsLast24h(context: Context): ExportResult {
-    val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
-    val items = linkedSetOf<String>()
-    var usedTimeFilter = false
+private fun saveSnapshot(context: Context, keys: Set<String>) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putStringSet(KEY_SNAPSHOT, keys).apply()
+}
+
+private fun loadAllRedCards(context: Context): LoadResult {
+    val byKey = linkedMapOf<String, RedCardEntry>()
 
     return try {
         context.contentResolver.query(CARDS_URI, null, null, null, null)?.use { cursor ->
-            val colNames = cursor.columnNames.toSet()
-
             val flagsCol = cursor.getColumnIndex("flags")
             val flagCol = cursor.getColumnIndex("flag")
             val flagIdx = when {
@@ -159,7 +258,13 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
                 else -> -1
             }
 
-            val timeIdx = cursor.getColumnIndex("mod")
+            val idCol = cursor.getColumnIndex("_id")
+            val cardIdCol = cursor.getColumnIndex("card_id")
+            val idIdx = when {
+                idCol >= 0 -> idCol
+                cardIdCol >= 0 -> cardIdCol
+                else -> -1
+            }
 
             val questionIdx = cursor.getColumnIndex("question")
             val sfldIdx = cursor.getColumnIndex("sfld")
@@ -170,17 +275,12 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
                 else -> -1
             }
 
+            var rowIndex = 0
             while (cursor.moveToNext()) {
+                rowIndex++
                 val rawFlag = if (flagIdx >= 0) cursor.getInt(flagIdx) else 0
                 val flagCode = rawFlag and 0b111
                 if (flagCode != 1 && rawFlag != 1) continue
-
-                if (timeIdx >= 0) {
-                    usedTimeFilter = true
-                    val rawMod = cursor.getLong(timeIdx)
-                    val modMs = if (rawMod < 10_000_000_000L) rawMod * 1000L else rawMod
-                    if (modMs > 0 && modMs < cutoffMs) continue
-                }
 
                 val rawText = if (textIdx >= 0) {
                     runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
@@ -188,38 +288,21 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
                     ""
                 }
                 val firstLine = cleanFirstLine(rawText)
-                if (firstLine.isNotBlank()) {
-                    items.add(firstLine)
-                }
-            }
+                if (firstLine.isBlank()) continue
 
-            if (items.isEmpty() && usedTimeFilter) {
-                cursor.moveToPosition(-1)
-                while (cursor.moveToNext()) {
-                    val rawFlag = if (flagIdx >= 0) cursor.getInt(flagIdx) else 0
-                    val flagCode = rawFlag and 0b111
-                    if (flagCode != 1 && rawFlag != 1) continue
-                    val rawText = if (textIdx >= 0) {
-                        runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
-                    } else {
-                        ""
-                    }
-                    val firstLine = cleanFirstLine(rawText)
-                    if (firstLine.isNotBlank()) items.add(firstLine)
+                val idPart = if (idIdx >= 0) {
+                    runCatching { cursor.getLong(idIdx).toString() }.getOrDefault("")
+                } else {
+                    ""
                 }
-                val listText = items.joinToString("\n") { "• $it" }
-                return ExportResult(
-                    text = listText,
-                    status = "За 24ч по mod пусто — показано всего красных: ${items.size} (колонок: ${colNames.size})"
-                )
+                val key = if (idPart.isNotBlank()) "id:$idPart" else "line:$firstLine#$rowIndex"
+                byKey.putIfAbsent(key, RedCardEntry(key = key, firstLine = firstLine))
             }
-        } ?: return ExportResult("", "Курсор AnkiDroid не вернул данных")
+        } ?: return LoadResult(emptyList(), "Курсор AnkiDroid не вернул данных")
 
-        val listText = items.joinToString("\n") { "• $it" }
-        val modeNote = if (usedTimeFilter) "фильтр по mod (24ч)" else "без фильтра времени"
-        ExportResult(listText, "Найдено: ${items.size} ($modeNote)")
+        LoadResult(byKey.values.toList(), "Загружено красных карточек: ${byKey.size}")
     } catch (e: Exception) {
-        ExportResult("", "Ошибка чтения: ${e.message ?: e.javaClass.simpleName}")
+        LoadResult(emptyList(), "Ошибка чтения: ${e.message ?: e.javaClass.simpleName}")
     }
 }
 
@@ -241,7 +324,7 @@ private fun cleanFirstLine(raw: String): String {
 
 private fun saveTxtToDownloads(context: Context, content: String): String {
     val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date())
-    val fileName = "anki_red_24h_$stamp.txt"
+    val fileName = "anki_red_new_$stamp.txt"
 
     return try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
