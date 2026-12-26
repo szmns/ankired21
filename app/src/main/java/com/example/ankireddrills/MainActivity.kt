@@ -1,198 +1,253 @@
 package com.example.ankireddrills
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.ichi2.anki.FlashCardsContract
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-data class DrillItem(
-    val word: String,
-    val task: String,
-    val answer: String
-)
+private const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
+private val CARDS_URI: Uri = Uri.parse("content://com.ichi2.anki.flashcards/cards")
 
 class MainActivity : ComponentActivity() {
-    private val ankiPermission = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
-    private var onPermissionResult: ((Boolean) -> Unit)? = null
-
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> onPermissionResult?.invoke(granted) }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                var apiKey by remember { mutableStateOf("") }
-                var status by remember { mutableStateOf("Готово к запуску") }
-                var drills by remember { mutableStateOf<List<DrillItem>>(emptyList()) }
-                var showAnswers by remember { mutableStateOf(false) }
-                val scope = rememberCoroutineScope()
-
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text("Anki Red Drills", style = MaterialTheme.typography.headlineSmall)
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it },
-                            label = { Text("Gemini API Key") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true
-                        )
-                        Button(
-                            onClick = {
-                                ensureAnkiPermission { granted ->
-                                    if (!granted) {
-                                        status = "Нет доступа к AnkiDroid API"
-                                        return@ensureAnkiPermission
-                                    }
-                                    scope.launch {
-                                        status = "Читаю карточки..."
-                                        val words = withContext(Dispatchers.IO) { readRedWords() }
-                                        if (words.isEmpty()) {
-                                            status = "Карточки с флагом 1 не найдены (или проверьте API AnkiDroid)"
-                                            return@launch
-                                        }
-                                        if (apiKey.isBlank()) {
-                                            status = "Найдено слов: ${words.size}. Вставьте Gemini API Key для генерации"
-                                            drills = words.map { DrillItem(it, "Переведите и составьте фразу: $it", it) }
-                                            return@launch
-                                        }
-                                        status = "Генерирую упражнения (${words.size} слов)..."
-                                        drills = withContext(Dispatchers.IO) {
-                                            generateDrills(apiKey.trim(), words)
-                                        }
-                                        status = "Готово: ${drills.size} упражнений"
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Собрать из красных карточек")
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { showAnswers = !showAnswers }) {
-                                Text(if (showAnswers) "Скрыть ответы" else "Показать ответы")
-                            }
-                        }
-                        Text(status, style = MaterialTheme.typography.bodyMedium)
-
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(drills) { item ->
-                                Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Text(item.word, style = MaterialTheme.typography.titleMedium)
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(item.task)
-                                        if (showAnswers) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text("Ответ: ${item.answer}", style = MaterialTheme.typography.bodySmall)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                RedExportScreen()
             }
         }
     }
+}
 
-    private fun ensureAnkiPermission(cb: (Boolean) -> Unit) {
-        if (ContextCompat.checkSelfPermission(this, ankiPermission) == PackageManager.PERMISSION_GRANTED) {
-            cb(true)
+@Composable
+private fun RedExportScreen() {
+    val context = LocalContext.current
+    var status by remember { mutableStateOf("Готово к выгрузке") }
+    var exportText by remember { mutableStateOf("") }
+
+    fun runExport() {
+        val result = loadRedCardsLast24h(context)
+        exportText = result.text
+        status = result.status
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runExport()
         } else {
-            onPermissionResult = cb
-            permissionLauncher.launch(ankiPermission)
+            status = "Нет разрешения на базу AnkiDroid"
         }
     }
 
-    private fun readRedWords(): List<String> {
-        val result = mutableListOf<String>()
-        val noteIds = mutableSetOf<Long>()
-        val cardUri = Uri.parse("content://com.ichi2.anki.flashcards/cards")
-        contentResolver.query(cardUri, null, null, null, null)?.use { c ->
-            val noteCol = c.getColumnIndex("note_id")
-            val flagCol = c.getColumnIndex("flags")
-            while (c.moveToNext()) {
-                val flags = if (flagCol >= 0) c.getInt(flagCol) else 0
-                val flagColor = flags and 0b111
-                if (flagColor == 1 && noteCol >= 0) {
-                    noteIds.add(c.getLong(noteCol))
-                }
-            }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Anki Red 24h Export", style = MaterialTheme.typography.headlineSmall)
+
+        Button(
+            onClick = {
+                val hasPerm = ContextCompat.checkSelfPermission(context, ANKI_PERMISSION) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (hasPerm) runExport() else permissionLauncher.launch(ANKI_PERMISSION)
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Собрать красные за 24 часа")
         }
-        val noteUri = FlashCardsContract.Note.CONTENT_URI
-        for (nid in noteIds.take(15)) {
-            val uri = Uri.withAppendedPath(noteUri, nid.toString())
-            contentResolver.query(uri, null, null, null, null)?.use { n ->
-                if (n.moveToFirst()) {
-                    val fldsIdx = n.getColumnIndex(FlashCardsContract.Note.FLDS)
-                    if (fldsIdx >= 0) {
-                        val firstField = n.getString(fldsIdx).split("\u001f").firstOrNull().orEmpty()
-                        val clean = firstField.replace(Regex("<[^>]*>"), "").trim()
-                        if (clean.isNotEmpty()) result.add(clean)
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("anki_red_24h", exportText))
+                    status = "Скопировано в буфер"
+                },
+                enabled = exportText.isNotBlank()
+            ) {
+                Text("Копировать")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, exportText)
                     }
-                }
+                    context.startActivity(Intent.createChooser(intent, "Отправить список"))
+                },
+                enabled = exportText.isNotBlank()
+            ) {
+                Text("Поделиться")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    status = saveTxtToDownloads(context, exportText)
+                },
+                enabled = exportText.isNotBlank()
+            ) {
+                Text("Сохранить .txt")
             }
         }
-        return result
-    }
 
-    private fun generateDrills(apiKey: String, words: List<String>): List<DrillItem> {
-        val prompt = """
-            Создай короткие упражнения для слов: ${words.joinToString(", ")}.
-            Верни ТОЛЬКО JSON-массив вида [{"word":"...","task":"...","answer":"..."}].
-        """.trimIndent()
-        val bodyJson = JSONObject().put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        Text(status, style = MaterialTheme.typography.bodyMedium)
+
+        Surface(
+            tonalElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            Text(
+                text = if (exportText.isBlank()) "Список появится здесь" else exportText,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .padding(12.dp)
+                    .verticalScroll(rememberScrollState())
             )
-        )
-        val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
-            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        OkHttpClient().newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            val text = JSONObject(raw)
-                .optJSONArray("candidates")?.optJSONObject(0)
-                ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
-                ?.optString("text").orEmpty()
-                .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            val arr = JSONArray(text)
-            return (0 until arr.length()).map { i ->
-                val obj = arr.getJSONObject(i)
-                DrillItem(
-                    word = obj.optString("word"),
-                    task = obj.optString("task"),
-                    answer = obj.optString("answer")
+        }
+    }
+}
+
+private data class ExportResult(val text: String, val status: String)
+
+private fun loadRedCardsLast24h(context: Context): ExportResult {
+    val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+    val items = linkedSetOf<String>()
+    var usedTimeFilter = false
+
+    return try {
+        context.contentResolver.query(CARDS_URI, null, null, null, null)?.use { cursor ->
+            val colNames = cursor.columnNames.toSet()
+            val flagIdx = listOf("flags", "flag").firstNotNullOfOrNull { name ->
+                cursor.getColumnIndex(name).takeIf { it >= 0 }
+            }
+            val timeIdx = listOf("mod", "usn", "id").firstNotNullOfOrNull { name ->
+                if (name == "mod") cursor.getColumnIndex(name).takeIf { it >= 0 } else -1
+            } ?: -1
+
+            val textIdx = cursor.columnIndex("question").takeIf { it >= 0 }
+                ?: cursor.columnIndex("sfld").takeIf { it >= 0 }
+                ?: 0
+
+            while (cursor.moveToNext()) {
+                val rawFlag = if (flagIdx != null) cursor.getInt(flagIdx) else 0
+                val flagCode = rawFlag and 0b111 // младшие биты цвета флага в Anki
+                if (flagCode != 1 && rawFlag != 1) continue
+
+                if (timeIdx >= 0) {
+                    usedTimeFilter = true
+                    val rawMod = cursor.getLong(timeIdx)
+                    val modMs = if (rawMod < 10_000_000_000L) rawMod * 1000L else rawMod
+                    if (modMs > 0 && modMs < cutoffMs) continue
+                }
+
+                val rawText = runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                val firstLine = cleanFirstLine(rawText)
+                if (firstLine.isNotBlank()) {
+                    items.add(firstLine)
+                }
+            }
+
+            if (items.isEmpty() && usedTimeFilter) {
+                // Фолбэк: если mod в вашей базе не обновляется при смене флага, покажем все flag=1
+                cursor.moveToPosition(-1)
+                while (cursor.moveToNext()) {
+                    val rawFlag = if (flagIdx != null) cursor.getInt(flagIdx) else 0
+                    val flagCode = rawFlag and 0b111
+                    if (flagCode != 1 && rawFlag != 1) continue
+                    val rawText = runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                    val firstLine = cleanFirstLine(rawText)
+                    if (firstLine.isNotBlank()) items.add(firstLine)
+                }
+                val listText = items.joinToString("\n") { "• $it" }
+                return ExportResult(
+                    text = listText,
+                    status = "За 24ч по mod пусто — показано всего красных: ${items.size} (колонок: ${colNames.size})"
                 )
             }
+        } ?: return ExportResult("", "Курсор AnkiDroid не вернул данных")
+
+        val listText = items.joinToString("\n") { "• $it" }
+        val modeNote = if (usedTimeFilter) "фильтр по mod (24ч)" else "без фильтра времени"
+        ExportResult(listText, "Найдено: ${items.size} ($modeNote)")
+    } catch (e: Exception) {
+        ExportResult("", "Ошибка чтения: ${e.message ?: e.javaClass.simpleName}")
+    }
+}
+
+private fun cleanFirstLine(raw: String): String {
+    val noTags = raw
+        .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+        .replace(Regex("<[^>]*>"), " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+    return noTags
+        .lineSequence()
+        .map { it.replace(Regex("\\s+"), " ").trim() }
+        .firstOrNull { it.isNotBlank() }
+        .orEmpty()
+}
+
+private fun saveTxtToDownloads(context: Context, content: String): String {
+    val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date())
+    val fileName = "anki_red_24h_$stamp.txt"
+
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return "Не удалось создать файл в Загрузках"
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+            }
+            "Сохранено в Загрузки/$fileName"
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val file = File(dir, fileName)
+            file.writeText(content, Charsets.UTF_8)
+            "Сохранено в ${file.absolutePath}"
         }
+    } catch (e: Exception) {
+        "Ошибка сохранения: ${e.message ?: e.javaClass.simpleName}"
     }
 }
