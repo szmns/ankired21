@@ -10,7 +10,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="Anki Red Drills"
+        android:label="AnkiRed21"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         tools:replace="android:label">
         <activity
