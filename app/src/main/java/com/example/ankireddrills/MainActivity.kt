@@ -1,6 +1,5 @@
 package com.example.ankireddrills
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -151,20 +150,29 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
     return try {
         context.contentResolver.query(CARDS_URI, null, null, null, null)?.use { cursor ->
             val colNames = cursor.columnNames.toSet()
-            val flagIdx = listOf("flags", "flag").firstNotNullOfOrNull { name ->
-                cursor.getColumnIndex(name).takeIf { it >= 0 }
-            }
-            val timeIdx = listOf("mod", "usn", "id").firstNotNullOfOrNull { name ->
-                if (name == "mod") cursor.getColumnIndex(name).takeIf { it >= 0 } else -1
-            } ?: -1
 
-            val textIdx = cursor.columnIndex("question").takeIf { it >= 0 }
-                ?: cursor.columnIndex("sfld").takeIf { it >= 0 }
-                ?: 0
+            val flagsCol = cursor.getColumnIndex("flags")
+            val flagCol = cursor.getColumnIndex("flag")
+            val flagIdx = when {
+                flagsCol >= 0 -> flagsCol
+                flagCol >= 0 -> flagCol
+                else -> -1
+            }
+
+            val timeIdx = cursor.getColumnIndex("mod")
+
+            val questionIdx = cursor.getColumnIndex("question")
+            val sfldIdx = cursor.getColumnIndex("sfld")
+            val textIdx = when {
+                questionIdx >= 0 -> questionIdx
+                sfldIdx >= 0 -> sfldIdx
+                cursor.columnCount > 0 -> 0
+                else -> -1
+            }
 
             while (cursor.moveToNext()) {
-                val rawFlag = if (flagIdx != null) cursor.getInt(flagIdx) else 0
-                val flagCode = rawFlag and 0b111 // младшие биты цвета флага в Anki
+                val rawFlag = if (flagIdx >= 0) cursor.getInt(flagIdx) else 0
+                val flagCode = rawFlag and 0b111
                 if (flagCode != 1 && rawFlag != 1) continue
 
                 if (timeIdx >= 0) {
@@ -174,7 +182,11 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
                     if (modMs > 0 && modMs < cutoffMs) continue
                 }
 
-                val rawText = runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                val rawText = if (textIdx >= 0) {
+                    runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                } else {
+                    ""
+                }
                 val firstLine = cleanFirstLine(rawText)
                 if (firstLine.isNotBlank()) {
                     items.add(firstLine)
@@ -182,13 +194,16 @@ private fun loadRedCardsLast24h(context: Context): ExportResult {
             }
 
             if (items.isEmpty() && usedTimeFilter) {
-                // Фолбэк: если mod в вашей базе не обновляется при смене флага, покажем все flag=1
                 cursor.moveToPosition(-1)
                 while (cursor.moveToNext()) {
-                    val rawFlag = if (flagIdx != null) cursor.getInt(flagIdx) else 0
+                    val rawFlag = if (flagIdx >= 0) cursor.getInt(flagIdx) else 0
                     val flagCode = rawFlag and 0b111
                     if (flagCode != 1 && rawFlag != 1) continue
-                    val rawText = runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                    val rawText = if (textIdx >= 0) {
+                        runCatching { cursor.getString(textIdx) }.getOrNull().orEmpty()
+                    } else {
+                        ""
+                    }
                     val firstLine = cleanFirstLine(rawText)
                     if (firstLine.isNotBlank()) items.add(firstLine)
                 }
